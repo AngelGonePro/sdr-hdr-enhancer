@@ -1660,21 +1660,37 @@ ipcMain.handle('generate-dolby-vision-dynamic', async (event, payload) => {
           const flatAvgPq = nitsToPq12Bit(Math.max(1, trustedMaxFALL));
           console.log(`[DV flat-metadata diagnostic] generating synthetic flat RPU: frames=${rpuFrameCount} min_pq=1 max_pq=${flatMaxPq} avg_pq=${flatAvgPq} (max should correspond to ~${trustedMaxCLL} nits, avg to ~${trustedMaxFALL} nits)`);
           // 3a: generate the synthetic, flat RPU matching the real frame count
+          const level6Cfg = {
+            max_display_mastering_luminance: Math.round(masteringPeak),
+            min_display_mastering_luminance: 50,
+            max_content_light_level: Math.round(trustedMaxCLL),
+            max_frame_average_light_level: Math.max(1, Math.round(trustedMaxFALL))
+          };
+          // Per-scene L1 from this app's own measurements when they are available and pass every check;
+          // otherwise (or if dovi_tool rejects them) the proven flat version below.
+          let sceneDone = false;
+          const scene = buildSceneShots(payload.perSample, rpuFrameCount, flatMaxPq, flatAvgPq);
+          if (scene.error) {
+            console.log(`[DV per-scene L1] not used, keeping the flat metadata: ${scene.error}`);
+          } else {
+            console.log(`[DV per-scene L1] ${scene.info.shots} shots (${scene.info.cuts} detected cuts) over ${rpuFrameCount} frames: max_pq ${scene.info.maxLo}..${scene.info.maxHi} (cap ${flatMaxPq}), avg_pq ${scene.info.avgLo}..${scene.info.avgHi} (cap ${flatAvgPq}), min_pq 1`);
+            fs.writeFileSync(flatRpuConfigPath, JSON.stringify({ profile: '8.1', level6: level6Cfg, shots: scene.shots }));
+            const rScene = await runStep(payload.doviToolPath, ['generate', '-j', flatRpuConfigPath, '-o', flatRpuPath]);
+            if (rScene.code === 0 && fs.existsSync(flatRpuPath) && fs.statSync(flatRpuPath).size > 0) sceneDone = true;
+            else { console.log('[DV per-scene L1] dovi_tool rejected the per-scene config, falling back to flat metadata:', String(rScene.stderr).slice(-300)); try { fs.rmSync(flatRpuPath, { force: true }); } catch (e) {} }
+          }
+          if (!sceneDone) {
           fs.writeFileSync(flatRpuConfigPath, JSON.stringify({
             profile: '8.1',
             length: rpuFrameCount,
-            level6: {
-              max_display_mastering_luminance: Math.round(masteringPeak),
-              min_display_mastering_luminance: 50,
-              max_content_light_level: Math.round(trustedMaxCLL),
-              max_frame_average_light_level: Math.max(1, Math.round(trustedMaxFALL))
-            },
+            level6: level6Cfg,
             default_metadata_blocks: [
               { Level1: { min_pq: 1, max_pq: flatMaxPq, avg_pq: flatAvgPq } }
             ]
           }));
           const rGen = await runStep(payload.doviToolPath, ['generate', '-j', flatRpuConfigPath, '-o', flatRpuPath]);
           if (rGen.code !== 0) throw new Error('Synthetic flat RPU generation failed: ' + rGen.stderr.slice(-300));
+          }
           // 3b: edit the real RPU - level6 (confirmed working) + pull
           // the flat L1 data in from the synthetic RPU via source_rpu
           fs.writeFileSync(editConfigPath, JSON.stringify({
@@ -1710,7 +1726,7 @@ ipcMain.handle('generate-dolby-vision-dynamic', async (event, payload) => {
           const finalCheck = fs.existsSync(tempMkv) ? fs.statSync(tempMkv) : null;
           if (finalCheck && finalCheck.size > 0) {
             fs.renameSync(tempMkv, inputPath);
-            console.log(`Dolby Vision RPU (L1/L6) metadata corrected (see the [HDR10 static SEI patch] line for the HDR10 static values): MaxCLL=${trustedMaxCLL} MaxFALL=${trustedMaxFALL} nits (this app's own verified measurement, flattened across all ${rpuFrameCount} frames, independent of MediaInfo)`);
+            console.log(`Dolby Vision RPU (L1/L6) metadata corrected (see the [HDR10 static SEI patch] line for the HDR10 static values): MaxCLL=${trustedMaxCLL} MaxFALL=${trustedMaxFALL} nits (this app's own verified measurement, ${sceneDone ? 'file-wide caps with per-scene L1 inside them' : 'flattened across all ' + rpuFrameCount + ' frames'}, independent of MediaInfo)`);
           } else {
             throw new Error('corrected output file missing or empty');
           }
@@ -1722,7 +1738,10 @@ ipcMain.handle('generate-dolby-vision-dynamic', async (event, payload) => {
           // through (like the earlier hdr10_metadata field error) left
           // every temp file from the successful earlier steps behind.
           // Now always runs, regardless of success or failure.
-          for (const p of [tempHevc, tempRpu, tempRpuEdited, tempHevcEdited, editConfigPath, flatRpuConfigPath, flatRpuPath]) { try { if (fs.existsSync(p)) fs.rmSync(p); } catch (e) {} }
+          // tempMkv is included too: when the final mkvmerge remux fails partway (for example the
+          // drive fills up), it leaves a partial _tmp_dvfix_*.mkv behind. On success it has already
+          // been renamed over the real output, so it no longer exists here and this does nothing.
+          for (const p of [tempHevc, tempRpu, tempRpuEdited, tempHevcEdited, tempMkv, editConfigPath, flatRpuConfigPath, flatRpuPath]) { try { if (fs.existsSync(p)) fs.rmSync(p); } catch (e) {} }
         }
       }
       resolve({ success: true, outputPath: inputPath, reportedMaxCLL });
@@ -1731,8 +1750,91 @@ ipcMain.handle('generate-dolby-vision-dynamic', async (event, payload) => {
   });
 });
 
-ipcMain.handle('measure-real-hdr-brightness', async (event, payload) => {
-  console.log('\n===== REAL HDR BRIGHTNESS MEASUREMENT START =====\n');
+// ---- Per-scene Dolby Vision L1 builder -------------------------------------------------------------
+// Turns the app's own per-frame brightness readings (every 5th frame, see measure-real-hdr-brightness)
+// into per-shot Level 1 metadata for dovi_tool's generator ("shots" with Level1 blocks - format taken from
+// dovi_tool's own docs/generator.md and assets/generator_examples/l1_cmv40.json).
+// Safety rules (each one is enforced in code, and logged):
+//  - a shot's max_pq is NEVER below what was measured in that shot (no highlight clipping on the TV), and never
+//    above the file's trusted MaxCLL; its avg_pq never above the trusted MaxFALL
+//  - min_pq stays 1, exactly as the flat version always used (black handling is not touched)
+//  - cuts are detected from big jumps in average/peak level; shots shorter than ~1 s are merged into the
+//    previous one, shots longer than ~5 s are split, and inside continuous footage the values may rise at once
+//    but only fall gradually (no pumping between neighbouring shots)
+//  - anything unexpected returns { error } and the caller keeps the old flat metadata
+function buildSceneShots(perSample, frameCount, flatMaxPq, flatAvgPq) {
+  try {
+    if (!perSample || !Array.isArray(perSample.ymax) || !Array.isArray(perSample.yavg)) return { error: 'no per-frame readings' };
+    const step = perSample.step | 0, n = perSample.ymax.length;
+    if (!(step > 0) || n !== perSample.yavg.length) return { error: 'inconsistent readings' };
+    if (!(frameCount > 0)) return { error: 'unknown frame count' };
+    const expected = Math.ceil(frameCount / step);
+    if (n < 8 || Math.abs(n - expected) > 2) return { error: `reading count ${n} does not match the ${frameCount} frames of the file (expected about ${expected})` };
+    const codeMax = perSample.scale || 1023;
+    const toPq = (code) => Math.max(0, Math.min(4095, Math.round((code / codeMax) * 4095)));
+    const mx = perSample.ymax.map(toPq), av = perSample.yavg.map(toPq);
+    const CUT_AVG = 300, CUT_MAX = 600, MIN_SHOT = 24, MAX_SHOT = 120, SLEW = 200;
+    // 1) cut detection on sample indices
+    let starts = [0];
+    for (let i = 1; i < n; i++) {
+      if (Math.abs(av[i] - av[i - 1]) > CUT_AVG || Math.abs(mx[i] - mx[i - 1]) > CUT_MAX) starts.push(i);
+    }
+    const cutAt = new Set(starts);           // sample indices where a real cut was detected
+    // 2) merge shots shorter than MIN_SHOT frames into the previous one
+    const minS = Math.ceil(MIN_SHOT / step), maxS = Math.ceil(MAX_SHOT / step);
+    let merged = [0];
+    for (let k = 1; k < starts.length; k++) { if (starts[k] - merged[merged.length - 1] >= minS) merged.push(starts[k]); }
+    // the tail: a last shot that would be too short joins the one before it
+    if (merged.length > 1 && n - merged[merged.length - 1] < minS) merged.pop();
+    // 3) split shots longer than MAX_SHOT frames into equal pieces (these boundaries are NOT cuts)
+    const bounds = [];   // {s, e, cut}
+    for (let k = 0; k < merged.length; k++) {
+      const s0 = merged[k], e0 = (k + 1 < merged.length) ? merged[k + 1] : n, len = e0 - s0;
+      const pieces = Math.max(1, Math.ceil(len / maxS));
+      for (let p = 0; p < pieces; p++) {
+        const ps = s0 + Math.round(len * p / pieces), pe = s0 + Math.round(len * (p + 1) / pieces);
+        if (pe > ps) bounds.push({ s: ps, e: pe, cut: p === 0 });
+      }
+    }
+    // 4) per-shot values + safety rules
+    const shots = []; let prev = null, floorViolations = 0;
+    for (const b of bounds) {
+      let m = 0, aSum = 0;
+      for (let i = b.s; i < b.e; i++) { if (mx[i] > m) m = mx[i]; aSum += av[i]; }
+      let a = Math.round(aSum / (b.e - b.s));
+      const rawMax = m;
+      if (prev && !b.cut) { m = Math.max(m, prev.max - SLEW); a = Math.max(a, prev.avg - SLEW); }   // rise at once, fall slowly
+      m = Math.min(m, flatMaxPq); a = Math.min(a, flatAvgPq);                                         // never above the trusted file-wide values
+      if (a > m - 1) a = Math.max(1, m - 1);
+      m = Math.max(m, a + 1);
+      if (m < Math.min(rawMax, flatMaxPq)) floorViolations++;                                         // can't happen; counted so a bug would show in the log
+      a = Math.max(1, a);
+      const startFrame = Math.min(frameCount - 1, b.s * step);
+      shots.push({ start: startFrame, max: m, avg: a, rawMax });
+      prev = shots[shots.length - 1];
+    }
+    // durations: each shot runs to the next one's start; the last runs to the end of the file
+    for (let k = 0; k < shots.length; k++) {
+      shots[k].duration = ((k + 1 < shots.length) ? shots[k + 1].start : frameCount) - shots[k].start;
+    }
+    const clean = shots.filter(s => s.duration > 0);
+    if (clean.length === 0 || clean[0].start !== 0) return { error: 'shot list invalid' };
+    let total = 0; for (const s of clean) total += s.duration;
+    if (total !== frameCount) return { error: `shot durations (${total}) do not add up to the ${frameCount} frames` };
+    if (floorViolations) return { error: `internal check failed (${floorViolations} shots below their measured peak)` };
+    return {
+      shots: clean.map(s => ({ start: s.start, duration: s.duration, metadata_blocks: [{ Level1: { min_pq: 1, max_pq: s.max, avg_pq: s.avg } }] })),
+      info: { shots: clean.length, cuts: cutAt.size, maxLo: Math.min(...clean.map(s => s.max)), maxHi: Math.max(...clean.map(s => s.max)), avgLo: Math.min(...clean.map(s => s.avg)), avgHi: Math.max(...clean.map(s => s.avg)) }
+    };
+  } catch (e) { return { error: String(e && e.message || e) }; }
+}
+
+// Measurement tail: converts the finished PQ picture to RGB, takes the max of R/G/B per pixel, then signalstats reads
+// Y = that maxRGB in PQ (YMAX -> MaxCLL), and the U plane carries the same values converted to linear light, whose
+// frame average (UAVG) is the true MaxFALL. Accuracy checked on encoded 0.5-4000 nit test patterns (within 0.5%).
+const RGB_MEASURE_TAIL = "zscale=pin=bt2020:p=bt2020:tin=smpte2084:t=smpte2084:min=2020_ncl:rin=limited:r=full,format=gbrp16le,extractplanes=r+g+b[sr][sg][sb];[sr][sg]blend=all_mode=lighten[srg];[srg][sb]blend=all_mode=lighten[smx];[smx]split[a][b];[b]lut=y='clip(10000*pow(max(pow(val/65535,1/78.84375)-0.8359375,0)/(18.8515625-18.6875*pow(val/65535,1/78.84375)),1/0.1593017578125)*65535/10000,0,65535)'[lin0];[lin0]split[lin][lin2];[a][lin][lin2]mergeplanes=0x001020:yuv444p16le,signalstats";
+const measureRealHdrOnce = async (payload, mode) => {
+  console.log(`\n===== REAL HDR BRIGHTNESS MEASUREMENT START (${mode === 'rgb' ? 'per-pixel max(R,G,B), linear-light frame average' : 'legacy luma-only'}) =====\n`);
   const ffmpegPath = payload.ffmpeg;
   const filePath = payload.filePath;
   const pixelFilters = payload.pixelFilters; // the app's own real, full pixel filter chain (crop + HDR transform), as built for the actual encode
@@ -1741,7 +1843,7 @@ ipcMain.handle('measure-real-hdr-brightness', async (event, payload) => {
   return new Promise((resolve) => {
     const args = [
       '-i', filePath,
-      '-vf', `select='not(mod(n\\,5))',${pixelFilters},format=yuv420p10le,signalstats,metadata=print:file=-`,
+      '-vf', `select='not(mod(n\\,5))',${pixelFilters},format=yuv420p10le,${mode === 'rgb' ? RGB_MEASURE_TAIL : 'signalstats'},metadata=print:file=-`,
       '-f', 'null', '-'
     ];
     let proc;
@@ -1753,19 +1855,35 @@ ipcMain.handle('measure-real-hdr-brightness', async (event, payload) => {
       resolve({ error: 'spawn failed' });
       return;
     }
+    // Parsed while it streams: the full signalstats output is far larger than the bounded log buffer
+    // (about 700 bytes per sampled frame - a feature film is tens of MB), so buffering it kept only the LAST
+    // part of the file and measured MaxCLL/MaxFALL from that tail alone. Only the three numbers per frame are kept.
+    const ymaxM = [], yavgM = [], uavgM = [];
+    let lineCarry = "";
+    const takeLine = (ln) => {
+      let m;
+      if ((m = /lavfi\.signalstats\.YMAX=(\d+)/.exec(ln))) ymaxM.push(parseInt(m[1], 10));
+      else if ((m = /lavfi\.signalstats\.YAVG=([\d.]+)/.exec(ln))) yavgM.push(parseFloat(m[1]));
+      else if ((m = /lavfi\.signalstats\.UAVG=([\d.]+)/.exec(ln))) uavgM.push(parseFloat(m[1]));
+    };
     let stdout = "";
     let stderr = "";
-    proc.stdout.on("data", d => stdout = appendBounded(stdout, d.toString()));
+    proc.stdout.on("data", d => {
+      lineCarry += d.toString();
+      const parts = lineCarry.split("\n");
+      lineCarry = parts.pop();
+      for (const ln of parts) takeLine(ln);
+    });
     proc.stderr.on("data", d => stderr = appendBounded(stderr, d.toString()));
     proc.on("close", (code) => {
+      if (lineCarry) takeLine(lineCarry);
       activeProcesses.delete('real-hdr-brightness-measure');
       if (code !== 0) {
         console.log('measurement failed, exit code', code, '- stderr tail:', stderr.trim().slice(-300));
         resolve({ error: 'measurement failed' });
         return;
       }
-      const ymaxMatches = [...stdout.matchAll(/lavfi\.signalstats\.YMAX=(\d+)/g)].map(m => parseInt(m[1], 10));
-      const yavgMatches = [...stdout.matchAll(/lavfi\.signalstats\.YAVG=([\d.]+)/g)].map(m => parseFloat(m[1]));
+      const ymaxMatches = ymaxM, yavgMatches = yavgM;
       if (ymaxMatches.length === 0){
         console.log('zero signal samples collected');
         resolve({ error: 'no samples' });
@@ -1773,20 +1891,45 @@ ipcMain.handle('measure-real-hdr-brightness', async (event, payload) => {
       }
       const m1 = 0.1593017578125, m2 = 78.84375;
       const c1 = 0.8359375, c2 = 18.8515625, c3 = 18.6875;
+      // maxCode: 65535 in the per-pixel max(R,G,B) mode (full-range 16-bit PQ), 1023 in the legacy luma-only mode
+      const maxCode = mode === 'rgb' ? 65535 : 1023;
       function pqCodeToNits(codeValue){
-        const v = Math.min(1, Math.max(0, codeValue / 1023));
+        const v = Math.min(1, Math.max(0, codeValue / maxCode));
         const vp = Math.pow(v, 1 / m2);
         const num = Math.max(vp - c1, 0);
         const den = c2 - c3 * vp;
         return Math.pow(num / den, 1 / m1) * 10000;
       }
-      const maxCLL = Math.round(Math.max(...ymaxMatches.map(pqCodeToNits)));
-      const maxFALL = Math.round(Math.max(...yavgMatches.map(pqCodeToNits)));
-      console.log(`real measured: MaxCLL=${maxCLL} MaxFALL=${maxFALL} (from ${ymaxMatches.length} sampled frames)`);
-      resolve({ maxCLL, maxFALL });
+      let maxCLL, maxFALL, perSample = null;
+      if (mode === 'rgb') {
+        // MaxCLL = brightest single colour component of any pixel (CTA-861.3 "maxRGB"), MaxFALL = highest
+        // frame average of that same maxRGB measured in LINEAR light (the U plane carries the linear average).
+        if (uavgM.length !== ymaxMatches.length) {
+          console.log('per-pixel measurement incomplete (' + uavgM.length + ' vs ' + ymaxMatches.length + ' readings)');
+          resolve({ error: 'incomplete readings' });
+          return;
+        }
+        maxCLL = Math.round(ymaxMatches.reduce((a, v) => Math.max(a, pqCodeToNits(v)), 0));
+        maxFALL = Math.round(uavgM.reduce((a, v) => Math.max(a, v * 10000 / 65535), 0));
+        if (ymaxMatches.length === yavgMatches.length) perSample = { step: 5, scale: 65535, ymax: ymaxMatches, yavg: yavgMatches.map(v => Math.round(v * 10) / 10) };
+      } else {
+        maxCLL = Math.round(ymaxMatches.reduce((a, v) => Math.max(a, pqCodeToNits(v)), 0));
+        maxFALL = Math.round(yavgMatches.reduce((a, v) => Math.max(a, pqCodeToNits(v)), 0));
+      }
+      console.log(`real measured: MaxCLL=${maxCLL} MaxFALL=${maxFALL} (from ${ymaxMatches.length} sampled frames, ${mode} mode)`);
+      // perSample (every 5th frame, in order: sample k = frame 5*k) feeds only the per-scene Dolby Vision step.
+      resolve({ maxCLL, maxFALL, perSample });
     });
     proc.on("error", err => { console.log('measurement process error:', err.message); resolve({ error: err.message }); });
   });
+};
+ipcMain.handle('measure-real-hdr-brightness', async (event, payload) => {
+  // Preferred: per-pixel max(R,G,B) in linear light (what MaxCLL/MaxFALL actually mean; verified against encoded
+  // test patterns of known nits). If that chain can't run on this machine, fall back to the old luma-only reading.
+  const r = await measureRealHdrOnce(payload, 'rgb');
+  if (r && !r.error) return r;
+  console.log('per-pixel measurement unavailable (' + (r && r.error) + ') - using the legacy luma-only measurement instead');
+  return await measureRealHdrOnce(payload, 'legacy');
 });
 
 // Empirically finds the highest safe npl value for THIS source's actual
@@ -2110,7 +2253,184 @@ ipcMain.handle('resample-dv-rpu', async (event, payload) => {
 // also the pattern these tools' own documentation recommends as the
 // normal way to use them (ffmpeg | NVEncC/QSVEncC/VCEEncC), not something
 // invented here — should have been built this way from the start.
+// ---------------------------------------------------------------------------
+// RATE GUARD (NVEncC two-stage encodes only).
+// Found from a real log: Full Metal Jacket (grainy 4K) was encoded with
+// --vbr 11000 --max-bitrate 30000 but ALSO a hard quality floor
+// (--qp-max 25:25:18). When grain needs more bits than the cap allows, the
+// encoder is forbidden from raising QP past qp-max, so the quality floor wins
+// over the bitrate cap: the measured result was ~135 Mbps (118 GB) instead of
+// <=30 Mbps. The qp-max floor exists on purpose (it stops B-frame starvation),
+// so it is not removed; instead, before the full encode, a few short samples
+// spread over the movie are encoded with the exact real settings and their
+// real bitrate is measured. If it is above the --max-bitrate this job asked
+// for, qp-max is raised (re-measured each time) just enough to fit. Content
+// that already fits is left completely untouched.
+// ---------------------------------------------------------------------------
+async function rateGuardCore(opts) {
+  const TAG = '[RATE GUARD]';
+  const { tool, toolArgs, totalDuration, startProbe, label } = opts;
+  try {
+    if (!/nvencc/i.test(path.basename(String(tool || '')))) return toolArgs;
+    const iQp = toolArgs.indexOf('--qp-max'), iMax = toolArgs.indexOf('--max-bitrate');
+    const outFlag = toolArgs.includes('-o') ? '-o' : (toolArgs.includes('--output') ? '--output' : null);
+    if (iQp === -1 || iMax === -1 || !outFlag) { console.log(TAG, `skipped (${label}): encoder args have no --qp-max/--max-bitrate/output`); return toolArgs; }
+    const dur = Number(totalDuration);
+    if (!(dur >= 40)) { console.log(TAG, `skipped (${label}): clip is ${isFinite(dur) ? dur.toFixed(0) : '?'}s (guard needs 40s+ to take samples)`); return toolArgs; }
+    const limitKbps = parseFloat(toolArgs[iMax + 1]);
+    const qpParts = String(toolArgs[iQp + 1]).split(':').map(Number);
+    if (!(limitKbps > 0) || qpParts.length !== 3 || qpParts.some(n => !isFinite(n))) return toolArgs;
+
+    const WINDOW = Math.max(4, Math.min(10, dur / 12)), FRACS = [0.15, 0.40, 0.62, 0.85];
+    const goalKbps = limitKbps * 0.85;       // aim a little under the cap
+    const t0 = Date.now();
+    console.log(TAG, `start (${label}): cap ${limitKbps} kbps, qp-max ${qpParts.join(':')}, ${FRACS.length} x ${WINDOW.toFixed(0)}s samples of ${dur.toFixed(0)}s`);
+    const qpStr = (d) => qpParts.map(n => Math.min(51, n + d)).join(':');
+
+    const probeOnce = (delta) => new Promise((resolveProbe) => {
+      const results = [];
+      let wi = 0;
+      const next = () => {
+        if (wi >= FRACS.length) return resolveProbe(results);
+        const start = Math.max(0, Math.floor(dur * FRACS[wi++]));
+        const probeFile = path.join(os.tmpdir(), `ratecheck-${Date.now()}-${Math.random().toString(36).slice(2)}.hevc`);
+        let tArgs = toolArgs.slice();
+        for (const flag of ['--dolby-vision-rpu', '--dolby-vision-profile']) { const k = tArgs.indexOf(flag); if (k !== -1) tArgs.splice(k, 2); }
+        tArgs[tArgs.indexOf(outFlag) + 1] = probeFile;
+        tArgs[tArgs.indexOf('--qp-max') + 1] = qpStr(delta);
+        let handle = null, finished = false;
+        const done = (kbps, note) => {
+          if (finished) return; finished = true;
+          clearTimeout(timer);
+          try { handle && handle.kill(); } catch (e) {}
+          try { if (fs.existsSync(probeFile)) fs.rmSync(probeFile, { force: true }); } catch (e) {}
+          try { handle && handle.cleanup && handle.cleanup(); } catch (e) {}
+          console.log(TAG, `  sample @${start}s qp-max +${delta}: ${kbps == null ? 'FAILED ' + (note || '') : kbps.toFixed(0) + ' kbps'}`);
+          if (kbps != null) results.push(kbps);
+          next();
+        };
+        const timer = setTimeout(() => done(null, 'timeout'), 240000);
+        try { handle = startProbe(start, WINDOW, tArgs); } catch (e) { return done(null, e.message); }
+        handle.toolProc.on('error', e => done(null, e.message));
+        handle.toolProc.on('close', code => {
+          let size = 0; try { size = fs.statSync(probeFile).size; } catch (e) {}
+          if (code === 0 && size > 0) done(size * 8 / (handle.seconds || WINDOW) / 1000); else done(null, `exit ${code}, ${size} bytes`);
+        });
+      };
+      next();
+    });
+
+    let delta = 0, lastMean = null;
+    let lowPt = null;                       // last measured point that was OVER the cap (qp-max too tight)
+    const measure = async (d) => {
+      const r = await probeOnce(d);
+      if (r.length < 2) return null;
+      return r.reduce((x, y) => x + y, 0) / r.length;
+    };
+    for (let round = 0; round < 4; round++) {
+      const mean = await measure(delta);
+      if (mean == null) { console.log(TAG, 'not enough valid samples; leaving encoder settings unchanged'); return toolArgs.slice(); }
+      lastMean = mean;
+      console.log(TAG, `round ${round + 1}: mean ${mean.toFixed(0)} kbps at qp-max ${qpStr(delta)} (limit ${limitKbps}, goal ${goalKbps.toFixed(0)})`);
+      if (mean <= limitKbps * 0.95) break;
+      lowPt = { d: delta, m: mean };
+      // HEVC bitrate roughly halves per +6 QP; jump straight there, then re-measure.
+      let step = Math.ceil(6 * Math.log2(mean / goalKbps));
+      step = Math.max(2, Math.min(14, step));
+      if (qpParts[0] + delta + step > 45) step = Math.max(0, 45 - qpParts[0] - delta);
+      if (step <= 0) { console.log(TAG, 'qp-max already at the safe ceiling (45); stopping'); break; }
+      delta += step;
+    }
+    // The jump above can overshoot: once qp-max is loose enough, the encoder's own
+    // --vbr average target takes over and the result can land far BELOW the cap,
+    // which throws away quality for no reason. Pull it back toward the goal.
+    if (delta > 0 && lowPt && lastMean != null && lastMean <= limitKbps * 0.95) {
+      let hi = { d: delta, m: lastMean };
+      for (let k = 0; k < 2 && hi.m < goalKbps * 0.7 && hi.d - lowPt.d > 1; k++) {
+        let d = Math.round(lowPt.d + (hi.d - lowPt.d) * Math.log(lowPt.m / goalKbps) / Math.log(lowPt.m / hi.m));
+        d = Math.max(lowPt.d + 1, Math.min(hi.d - 1, d));
+        const m = await measure(d);
+        if (m == null) break;
+        console.log(TAG, `refine ${k + 1}: mean ${m.toFixed(0)} kbps at qp-max ${qpStr(d)} (goal ${goalKbps.toFixed(0)})`);
+        if (m <= limitKbps * 0.95) hi = { d, m }; else lowPt = { d, m };
+      }
+      delta = hi.d; lastMean = hi.m;
+    }
+    const out = toolArgs.slice();
+    if (delta > 0) {
+      out[iQp + 1] = qpStr(delta);
+      console.log(TAG, `RAISED qp-max ${qpParts.join(':')} -> ${out[iQp + 1]} so the encode fits the ${limitKbps} kbps cap (last measured mean ${lastMean.toFixed(0)} kbps). Took ${((Date.now() - t0) / 1000).toFixed(0)}s.`);
+    } else {
+      console.log(TAG, `qp-max left as is (${qpParts.join(':')}): samples already fit the cap. Took ${((Date.now() - t0) / 1000).toFixed(0)}s.`);
+    }
+    return out;
+  } catch (err) {
+    console.log('[RATE GUARD] error, encoder settings left unchanged:', err && err.message || err);
+    return toolArgs;
+  }
+}
+
+// Plain two-stage path: ffmpeg -> NVEncC.
+function rateGuardPiped(ffmpeg, ffmpegArgs, tool, toolArgs, totalDuration) {
+  const iIn = ffmpegArgs.indexOf('-i');
+  if (iIn === -1 || ffmpegArgs.includes('pipe:0')) return Promise.resolve(toolArgs);
+  return rateGuardCore({ tool, toolArgs, totalDuration, label: 'ffmpeg -> NVEncC', startProbe: (start, win, tArgs) => {
+    const fArgs = ffmpegArgs.slice();
+    fArgs.splice(iIn, 0, '-ss', String(start));
+    fArgs.splice(fArgs.length - 1, 0, '-t', String(win));
+    const rf = routeArgsThroughTempFiles(fArgs);
+    const fp = spawn(ffmpeg, rf.args, { windowsHide: true });
+    const tp = spawn(tool, tArgs, { windowsHide: true });
+    fp.stdout.pipe(tp.stdin);
+    tp.stdin.on('error', () => {}); fp.stdout.on('error', () => {}); fp.on('error', () => {});
+    fp.stderr.on('data', () => {}); tp.stderr.on('data', () => {}); tp.stdout && tp.stdout.on('data', () => {});
+    return { toolProc: tp, seconds: win,
+      kill: () => { try { fp.kill('SIGKILL'); } catch (e) {} try { tp.kill('SIGKILL'); } catch (e) {} },
+      cleanup: () => { for (const x of rf.tempPaths) { try { fs.unlinkSync(x); } catch (e) {} } } };
+  } });
+}
+
+// vspipe path (motion-compensated denoise, RIFE / MVTools / CPU interpolation): vspipe -> ffmpeg -> NVEncC.
+function rateGuardTriple(vspipe, vspipeArgs, ffmpeg, ffmpegArgs, tool, toolArgs, totalDuration, totalOutputFrames) {
+  const dur = Number(totalDuration), frames = Number(totalOutputFrames);
+  if (!(dur > 0) || !(frames > 0)) return Promise.resolve(toolArgs);
+  const fps = frames / dur;
+  return rateGuardCore({ tool, toolArgs, totalDuration, label: 'vspipe -> ffmpeg -> NVEncC', startProbe: (start, win, tArgs) => {
+    const startFrame = Math.min(Math.max(0, Math.floor(start * fps)), Math.max(0, frames - 2));
+    const nFrames = Math.max(2, Math.ceil(win * fps));
+    const endFrame = Math.min(frames - 1, startFrame + nFrames - 1);
+    const vArgs = ['-s', String(startFrame), '-e', String(endFrame), ...vspipeArgs];
+    const rf = routeArgsThroughTempFiles(ffmpegArgs);
+    const vp = spawn(vspipe, vArgs, { windowsHide: true });
+    const fp = spawn(ffmpeg, rf.args, { windowsHide: true });
+    const tp = spawn(tool, tArgs, { windowsHide: true });
+    vp.stdout.pipe(fp.stdin); fp.stdout.pipe(tp.stdin);
+    vp.stdout.on('error', () => {}); fp.stdin.on('error', () => {}); fp.stdout.on('error', () => {}); tp.stdin.on('error', () => {});
+    vp.on('error', () => {}); fp.on('error', () => {});
+    vp.stderr.on('data', () => {}); fp.stderr.on('data', () => {}); tp.stderr.on('data', () => {}); tp.stdout && tp.stdout.on('data', () => {});
+    return { toolProc: tp, seconds: (endFrame - startFrame + 1) / fps,
+      kill: () => { for (const x of [vp, fp, tp]) { try { x.kill('SIGKILL'); } catch (e) {} } },
+      cleanup: () => { for (const x of rf.tempPaths) { try { fs.unlinkSync(x); } catch (e) {} } } };
+  } });
+}
+
+// NVEncC reads the source itself (--avhw native GPU decode+encode, no ffmpeg pipe).
+function rateGuardNative(tool, args, totalDuration, fps) {
+  const f = Number(fps);
+  if (!(f > 0)) return Promise.resolve(args);
+  return rateGuardCore({ tool, toolArgs: args, totalDuration, label: 'NVEncC native', startProbe: (start, win, tArgs) => {
+    const n = Math.max(2, Math.ceil(win * f));
+    const hh = Math.floor(start / 3600), mm = Math.floor((start % 3600) / 60), ss = start % 60;
+    const seek = `${hh}:${String(mm).padStart(2, '0')}:${String(ss).padStart(2, '0')}`;
+    const full = ['--seek', seek, '--frames', String(n), ...tArgs];
+    const tp = spawn(tool, full, { windowsHide: true });
+    tp.stderr.on('data', () => {}); tp.stdout && tp.stdout.on('data', () => {});
+    return { toolProc: tp, seconds: n / f, kill: () => { try { tp.kill('SIGKILL'); } catch (e) {} } };
+  } });
+}
+
 ipcMain.handle('run-piped-encode', async (event, payload) => {
+  payload = Object.assign({}, payload, { toolArgs: await rateGuardPiped(payload.ffmpeg, payload.ffmpegArgs, payload.tool, payload.toolArgs, payload.totalDuration) });
   return new Promise((resolve) => {
     const { ffmpeg, ffmpegArgs, tool, toolArgs, totalDuration, jobId } = payload;
     const { args: routedFfmpegArgs, tempPaths: ffmpegTemp } = routeArgsThroughTempFiles(ffmpegArgs);
@@ -2234,6 +2554,7 @@ ipcMain.handle('run-piped-encode', async (event, payload) => {
 // closed pipe, and a stage finishing naturally must let the NEXT stage
 // keep running until it's actually done consuming/producing.
 ipcMain.handle('run-triple-piped-encode', async (event, payload) => {
+  payload = Object.assign({}, payload, { toolArgs: await rateGuardTriple(payload.vspipe, payload.vspipeArgs, payload.ffmpeg, payload.ffmpegArgs, payload.tool, payload.toolArgs, payload.totalDuration, payload.totalOutputFrames) });
   return new Promise((resolve) => {
     const { vspipe, vspipeArgs, ffmpeg, ffmpegArgs, tool, toolArgs, totalDuration, totalOutputFrames, jobId } = payload;
     const { args: routedFfmpegArgs, tempPaths: ffmpegTemp } = routeArgsThroughTempFiles(ffmpegArgs);
@@ -2554,6 +2875,7 @@ ipcMain.handle('convert-chapters-to-mkvmerge', async (event, payload) => {
 // parsing pattern already proven there for external tools whose exact
 // progress format isn't testable from this environment.
 ipcMain.handle('run-nvencc-native', async (event, payload) => {
+  payload = Object.assign({}, payload, { args: await rateGuardNative(payload.toolPath, payload.args || [], payload.totalDuration, payload.fps) });
   return new Promise((resolve) => {
     const toolPath = payload.toolPath;
     const args = payload.args || [];
