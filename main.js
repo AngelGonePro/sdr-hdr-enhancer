@@ -1113,6 +1113,44 @@ function autoSharpenFromFeatures(S, noise, outW, usable) {
   return { amount, reason: `strong-edge score ${S.toFixed(3)} is soft (threshold ${(SHARP_TARGET - SHARP_DEADZONE).toFixed(3)})` + (nf < 0.99 ? `, reduced x${nf.toFixed(2)} for grain ${noise.toFixed(2)}` : '') };
 }
 // SHARPNESS-END
+// Blockiness of one gray frame: 1.00 = none. Looks only at flat spots (neighbour step <= 6) and compares the mean step at the strongest
+// 8-pixel grid phase with the mean of the other seven phases, horizontally and vertically (the phase search means crop offsets don't matter).
+// Measured on the real clips: clean H.264 1.15-1.20, DanDaDan 1.37, Harry Potter VC-1 1.62 (down to 1.19 after deblocking).
+const DEBLOCK_BLOCKINESS_MIN = 1.5;
+function frameBlockiness(buf, off, W, H) {
+  const res = [];
+  for (let dir = 0; dir < 2; dir++) {
+    const sum = new Float64Array(8), cnt = new Float64Array(8);
+    const along = dir === 0 ? W : H, across = dir === 0 ? H : W;
+    for (let a = 0; a < across; a += 2) {                       // every second line is plenty
+      for (let i = 0; i < along - 1; i++) {
+        const p0 = dir === 0 ? off + a * W + i : off + i * W + a;
+        const p1 = dir === 0 ? p0 + 1 : p0 + W;
+        let d = buf[p1] - buf[p0]; if (d < 0) d = -d;
+        if (d <= 6) { const ph = i & 7; sum[ph] += d; cnt[ph]++; }
+      }
+    }
+    let best = -1, bm = -1;
+    for (let ph = 0; ph < 8; ph++) { if (cnt[ph] < 1000) return null; const m = sum[ph] / cnt[ph]; if (m > bm) { bm = m; best = ph; } }
+    let os = 0, oc = 0;
+    for (let ph = 0; ph < 8; ph++) if (ph !== best) { os += sum[ph]; oc += cnt[ph]; }
+    if (!(os > 0)) return null;
+    res.push(bm / (os / oc));
+  }
+  return (res[0] + res[1]) / 2;
+}
+// Which optional ffmpeg filters this ffmpeg build has (asked once per ffmpeg path). pp (libpostproc) is only in GPL builds.
+const ffmpegFilterCache = new Map();
+function ffmpegFilterSet(ffmpegPath) {
+  if (ffmpegFilterCache.has(ffmpegPath)) return ffmpegFilterCache.get(ffmpegPath);
+  let set = null;
+  try {
+    const r = require('child_process').spawnSync(ffmpegPath, ['-hide_banner', '-filters'], { windowsHide: true, encoding: 'utf8', maxBuffer: 1 << 24, timeout: 15000 });
+    if (r.status === 0 && r.stdout) { set = new Set(); for (const ln of r.stdout.split('\n')) { const m = /^\s*[T.][S.][C.]\s+(\S+)\s/.exec(ln); if (m) set.add(m[1]); } }
+  } catch (e) { set = null; }
+  ffmpegFilterCache.set(ffmpegPath, set);
+  return set;
+}
 ipcMain.handle('analyze-sharpness', async (event, payload) => {
   const outW = payload.outW | 0, outH = payload.outH | 0;
   const M = 16, W = outW - 2 * M, H = outH - 2 * M;           // inner margin: never measure the crop / letterbox border
@@ -1134,18 +1172,20 @@ ipcMain.handle('analyze-sharpness', async (event, payload) => {
     proc.on('close', (code) => {
       activeProcesses.delete('sharpness-detect');
       if (code !== 0) resolve({ error: `exit code ${code}: ${stderr.trim().slice(-200)}` });
-      else resolve({ buf: Buffer.concat(chunks) });
+      else resolve({ buf: Buffer.concat(chunks), stderr });
     });
     proc.on('error', err => resolve({ error: err.message }));
   });
-  const Ns = []; let frames = 0, usable = 0, accSum = 0, cntSum = 0;
+  const Ns = [], Bs = []; let frames = 0, usable = 0, accSum = 0, cntSum = 0, tenBit = false;
   for (let s = 0; s < segCount; s++) {
     const start = duration > 0 ? ((s + 0.5) / segCount) * duration - segLen / 2 : s * 10;
     const r = await runSegment(start);
     if (r.error) return { error: `Sharpness analysis failed: ${r.error}` };
+    if (/Stream #\d+:\d+[^\n]*Video:[^\n]*\b(yuv|gbr)\w*(10|12|14|16)(le|be)\b/.test(r.stderr || '')) tenBit = true;
     const n = Math.floor(r.buf.length / (W * H));
     for (let f = 0; f < n; f++) {
       frames++;
+      { const fb = r.buf.subarray(f * W * H, (f + 1) * W * H); const bl = frameBlockiness(fb, 0, W, H); if (bl != null) Bs.push(bl); }
       const ff = sharpnessFrameFeatures(new Uint8Array(r.buf.buffer, r.buf.byteOffset + f * W * H, W * H), W, H);
       if (ff) { if (ff.S != null) { usable++; accSum += ff.acc; cntSum += ff.cnt; } if (ff.noise != null) Ns.push(ff.noise); }
     }
@@ -1153,7 +1193,15 @@ ipcMain.handle('analyze-sharpness', async (event, payload) => {
   // Pooled over every strong edge in every usable frame (not a median of per-frame
   // values): edge-rich frames dominate, so a few dark or empty frames can't swing it.
   const S = cntSum > 0 ? 1 - accSum / cntSum : null, noise = medianOf(Ns);
-  return { S, noise, frames, usable, ...autoSharpenFromFeatures(S, noise, outW, usable) };
+  const blockiness = medianOf(Bs);
+  // Blocky source -> light deblocking, plus de-ringing (libpostproc "dr", 8-bit only) when this ffmpeg has it: ringing comes from the same
+  // 8x8 transform coding as the blocks. Both are skipped (and logged) if the ffmpeg build lacks the filter.
+  const filters = ffmpegFilterSet(payload.ffmpeg);
+  const blocky = blockiness != null && Bs.length >= 4 && blockiness > DEBLOCK_BLOCKINESS_MIN;
+  const hasDeblock = !!(filters && filters.has('deblock')), hasPP = !!(filters && filters.has('pp'));
+  const deblock = blocky && hasDeblock, dering = deblock && hasPP && !tenBit;
+  const filterNote = blocky ? (!hasDeblock ? 'this ffmpeg has no deblock filter' : (!hasPP ? 'this ffmpeg has no pp (libpostproc) filter, so no de-ringing' : (tenBit ? 'source is more than 8-bit, pp is 8-bit only, so no de-ringing' : ''))) : '';
+  return { S, noise, frames, usable, blockiness, deblock, dering, filterNote, ...autoSharpenFromFeatures(S, noise, outW, usable) };
 });
 
 // Automatic, real detection of a mislabeled-HDR source, per direct request

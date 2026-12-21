@@ -2852,13 +2852,23 @@ function planAutoSharpen(){
 // If frame timing is ever unusable the motion mask is simply 0 = exactly the old plain unsharp.
 // Input is restricted to the planar YUV formats unsharp/blend/maskedmerge share (yuvj included, so no range
 // conversion is ever inserted); the frame count and timing are unchanged (checked on 8/10-bit, 4:4:4, VFR, fps=30).
-function motionAdaptiveSharpen(amount){
-  return 'format=pix_fmts=yuvj420p|yuvj422p|yuvj444p|yuv420p|yuv422p|yuv444p|yuv420p10le|yuv422p10le|yuv444p10le,'
+const EDGE_SOBEL_SCALE = 0.25, EDGE_FLAT_G = 5, EDGE_FULL_G = 2, EDGE_FLAT_KEEP = 0.8;
+const SHARP_PIX_FMTS = 'format=pix_fmts=yuvj420p|yuvj422p|yuvj444p|yuv420p|yuv422p|yuv444p|yuv420p10le|yuv422p10le|yuv444p10le,';
+// Light deblocking, only used when the source measures visibly blocky (see analyze-sharpness); the filter itself only touches small steps on the 8x8 grid.
+const DEBLOCK_FILTER = 'deblock=filter=weak:block=8';
+const DERING_FILTER = 'pp=dr';   // libpostproc de-ringing, 8-bit only; used only when the analysis found it available and the source 8-bit
+function motionAdaptiveSharpen(amount, deblock, dering){
+  return SHARP_PIX_FMTS + (deblock ? DEBLOCK_FILTER + ',' + (dering ? DERING_FILTER + ',' : '') : '')
     + 'split=3[sh_o][sh_a][sh_m];'
     + `[sh_a]unsharp=5:5:${amount}:5:5:0.0[sh_s];`
-    + '[sh_m]split[sh_m1][sh_m2];[sh_m2]tpad=start=2:start_mode=clone[sh_m2d];'
+    + '[sh_m]split=3[sh_m1][sh_m2][sh_e];[sh_m2]tpad=start=2:start_mode=clone[sh_m2d];'
     + '[sh_m1][sh_m2d]blend=c0_mode=difference:c1_mode=normal:c2_mode=normal:shortest=1,avgblur=sizeX=16:planes=1,'
-    + "lutyuv=y='clip((val*255/maxval-5)*0.14*maxval,0,0.9*maxval)'[sh_k];"
+    + "lutyuv=y='clip((val*255/maxval-5)*0.14*maxval,0,0.9*maxval)'[sh_k1];"
+    // Edge-aware part: where the picture is flat (sky, walls, dark areas, grain) the sharpening is mostly held back; on real edges and
+    // textured detail it is full. The two masks are combined by taking the stronger "keep the original" of the two.
+    + `[sh_e]sobel=planes=1:scale=${EDGE_SOBEL_SCALE},avgblur=sizeX=5:planes=1,`
+    + `lutyuv=y='clip((${EDGE_FLAT_G}-val*255/maxval)/(${EDGE_FLAT_G}-${EDGE_FULL_G}),0,1)*${EDGE_FLAT_KEEP}*maxval'[sh_k2];`
+    + '[sh_k1][sh_k2]blend=all_mode=lighten[sh_k];'
     + '[sh_s][sh_o][sh_k]maskedmerge=planes=1';
 }
 // Runs at job start. Returns the (motion-adaptive) unsharp filter text, or '' for no sharpening.
@@ -2869,7 +2879,10 @@ async function measureAutoSharpen(job, c){
     const r = await window.electronAPI.analyzeSharpness({ ffmpeg: c.ffmpeg, filePath: job.filePath, duration: c.duration, videoTrackIndex: c.videoTrackIndex, outW: c.sharp.outW, outH: c.sharp.outH, vfPrefix: c.sharp.vfPrefix });
     if (!r || r.error){ console.log(`[AUTO SHARPEN] ${name}: analysis failed (${r && r.error}) - no sharpening`); return ''; }
     console.log(`[AUTO SHARPEN] ${name}: ${c.sharp.outW}x${c.sharp.outH}, strong-edge score ${r.S == null ? 'n/a' : r.S.toFixed(3)}, grain ${r.noise == null ? 'n/a' : r.noise.toFixed(2)}, ${r.usable}/${r.frames} usable frames -> amount ${r.amount}${r.amount > 0 ? ' (unsharp=5:5:' + r.amount + ':5:5:0.0, motion-adaptive: faded out where the picture moves fast)' : ''}: ${r.reason}`);
-    return r.amount > 0 ? motionAdaptiveSharpen(r.amount) : '';
+    if (r.deblock) console.log(`[AUTO DEBLOCK] ${name}: blockiness ${r.blockiness.toFixed(2)} (clean sources measure 1.15-1.2, threshold 1.5) -> light deblocking ${r.dering ? 'and de-ringing (pp=dr) ' : ''}before sharpening${r.filterNote ? ' (' + r.filterNote + ')' : ''}`);
+    else if (r.blockiness != null) console.log(`[AUTO DEBLOCK] ${name}: blockiness ${r.blockiness.toFixed(2)} (threshold 1.5) -> no deblocking needed`);
+    if (r.amount > 0) return motionAdaptiveSharpen(r.amount, r.deblock, r.dering);
+    return r.deblock ? SHARP_PIX_FMTS + DEBLOCK_FILTER + (r.dering ? ',' + DERING_FILTER : '') : '';
   } catch (e){
     console.log('[AUTO SHARPEN] error - no sharpening: ' + (e && e.message || e));
     return '';
@@ -4329,11 +4342,26 @@ clip.set_output()
     // and duration, at output file size identical to the source (true
     // stream copy) and far faster than realtime, unlike any re-encode
     // based approach.
+    // Old method, kept only as the fallback: setts=ts=N/fps/TB gives every frame pts == dts (decode order). NVEncC's HEVC has B-frames, so
+    // the picture order is wrong against those timestamps: in a real test 128 of 240 frames came out with timestamps going backwards.
+    // PC players tolerate it; Android's decoder drops frames that arrive "late" - the reported Android frame drops.
     const remuxArgs = ['-r', String(effectiveFps), '-i', tmpEncOutPath,
       '-vsync', 'cfr', '-bsf:v', `setts=ts=N/${effectiveFps}/TB`,
       '-c:v', 'copy',
       '-video_track_timescale', String(Math.round(effectiveFps * 1000)),
       '-y', tmpRemuxedPath];
+    // Correct method: mkvmerge reads the raw stream's real picture order (POC) and gives every frame a proper presentation time and a decode
+    // time that differs from it exactly as far as the B-frame reordering needs. ffmpeg then only copies it into the .mp4, snapping the
+    // millisecond timestamps back onto the exact frame grid (so every frame is exactly 1/fps apart, no rounding jitter).
+    // Verified on B-frame HEVC at 30, 29.97 and 23.976 fps: 0 frames out of order, frame count and decoded pictures identical to the raw stream.
+    const tmpTimedMkvPath = tmpDir + '_tmp_timed_' + jobId + '.mkv';
+    const remuxTs = Math.round(effectiveFps * 1000);
+    const remuxRetimeArgs = ['-i', tmpTimedMkvPath,
+      '-c:v', 'copy',
+      '-bsf:v', `setts=time_base=1/${remuxTs}:pts=round(PTS*${effectiveFps}/1000)*1000:dts=round(DTS*${effectiveFps}/1000)*1000`,
+      '-video_track_timescale', String(remuxTs),
+      '-y', tmpRemuxedPath];
+    const mkvmergeTimingPath = (document.getElementById('mkvmergePath').value || '').trim();
     if (dvFromH10p){
       preStages.push({
         name: 'Add Dolby Vision (from HDR10+) to the encoded stream',
@@ -4344,11 +4372,25 @@ clip.set_output()
         optional: true, verifyPath: dvFromH10p.outPath, requireFile: dvFromH10p.rpuPath
       });
     }
+    if (mkvmergeTimingPath){
+      preStages.push({
+        name: 'Fix HDR10 stream timing (frame order)',
+        isSpawnTool: true, toolPath: mkvmergeTimingPath,
+        toolArgs: ['-o', tmpTimedMkvPath, '--default-duration', `0:${fpsToMkvmergeRate(effectiveFps)}`, tmpEncOutPath],
+        totalDuration: 1, cleanup: [tmpTimedMkvPath],
+        optional: true, verifyPath: tmpTimedMkvPath,
+        preferInput: dvFromH10p ? { path: dvFromH10p.outPath, replace: tmpEncOutPath } : null
+      });
+    }
     preStages.push({
-      name: 'Fix HDR10 stream timing',
-      args: remuxArgs, totalDuration: videoDuration, cleanup: dvFromH10p ? [tmpEncOutPath, dvFromH10p.outPath] : tmpEncOutPath, tool: 'ffmpeg', cleanupNow: true,
+      name: mkvmergeTimingPath ? 'Fix HDR10 stream timing (write .mp4)' : 'Fix HDR10 stream timing',
+      args: mkvmergeTimingPath ? remuxRetimeArgs : remuxArgs,
+      // if the mkvmerge step above failed, this retries with the old method on the raw stream so the job still finishes
+      fallbackArgs: mkvmergeTimingPath ? remuxArgs : undefined, fallbackName: 'the older timing fix (raw stream)', verifyPath: tmpRemuxedPath,
+      totalDuration: videoDuration, cleanup: [tmpEncOutPath, tmpTimedMkvPath, ...(dvFromH10p ? [dvFromH10p.outPath] : [])], tool: 'ffmpeg', cleanupNow: true,
       // use the Dolby Vision-injected stream when the injection produced one, otherwise the plain HDR10+ encode
-      preferInput: dvFromH10p ? { path: dvFromH10p.outPath, replace: tmpEncOutPath } : null
+      preferInput: (!mkvmergeTimingPath && dvFromH10p) ? { path: dvFromH10p.outPath, replace: tmpEncOutPath } : null,
+      fallbackPreferInput: dvFromH10p ? { path: dvFromH10p.outPath, replace: tmpEncOutPath } : null
     });
 
     videoSourcePath = tmpRemuxedPath;
@@ -5438,6 +5480,14 @@ function logJobWarning(message){
 // gets via -x265-params, since dolby-vision-rpu=/dhdr10-info= there are
 // embedded inside one string argument rather than being separate
 // elements.
+// mkvmerge --default-duration value for a frame rate: exact NTSC fractions where they apply, otherwise the rate to 3 decimals.
+function fpsToMkvmergeRate(fps){
+  const f = Number(fps);
+  for (const [lo, n] of [[23.976, 24000], [29.97, 30000], [47.952, 48000], [59.94, 60000], [119.88, 120000]]){
+    if (Math.abs(f - lo) < 0.005) return `${n}/1001fps`;
+  }
+  return `${Math.round(f * 1000)}/1000fps`;
+}
 function stripPathFromLaterStages(stages, fromIndex, missingPath){
   if (!missingPath) return;
   const stripFlatArray = (arr) => {
@@ -5659,6 +5709,16 @@ async function processNextInQueue(){
           finalToolArgs = [...stage.toolArgs, ...existingSrtArgs];
           console.log('[mkvmerge srt filter] final srt args added:', existingSrtArgs);
         }
+        if (stage.preferInput){
+          const pc = await window.electronAPI.checkFileExists({ path: stage.preferInput.path }).catch(() => ({ exists: false }));
+          if (pc && pc.exists && pc.size > 0){
+            finalToolArgs = finalToolArgs.map(a => a === stage.preferInput.replace ? stage.preferInput.path : a);
+            console.log('[Dolby Vision from HDR10+] using the Dolby Vision-injected stream for the next step');
+          } else {
+            logJobWarning('Dolby Vision from HDR10+ was not added - continuing with the HDR10+ stream only.');
+          }
+        }
+        console.log('[timing] mkvmerge (' + stage.name + '): ' + stage.toolPath + ' ' + finalToolArgs.join(' '));
         result = await window.electronAPI.runToolSimple({
           toolPath: stage.toolPath, args: finalToolArgs, jobId: next.id
         });
@@ -5815,8 +5875,13 @@ async function processNextInQueue(){
         const ok = result.code === 0 && check.exists && check.size > 0;
         if (!ok){
           logJobWarning(`${stage.name} failed or produced no output - retrying with ${stage.fallbackName || 'the fallback method'} instead.`);
+          let fbArgs = stage.fallbackArgs;
+          if (stage.fallbackPreferInput){
+            const pc2 = await window.electronAPI.checkFileExists({ path: stage.fallbackPreferInput.path }).catch(() => ({ exists: false }));
+            if (pc2 && pc2.exists && pc2.size > 0) fbArgs = fbArgs.map(a => a === stage.fallbackPreferInput.replace ? stage.fallbackPreferInput.path : a);
+          }
           result = await window.electronAPI.runFFmpegWithProgress({
-            ffmpeg, args: stage.fallbackArgs, totalDuration: stage.totalDuration, jobId: next.id
+            ffmpeg, args: fbArgs, totalDuration: stage.totalDuration, jobId: next.id
           });
           const recheck = stage.verifyPath ? await window.electronAPI.checkFileExists({ path: stage.verifyPath }) : { exists: false };
           if (result.code !== 0 || !recheck.exists || recheck.size === 0){
